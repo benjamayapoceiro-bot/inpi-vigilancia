@@ -5,23 +5,29 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: chequeo-boletines-inpi
+  cancel-in-progress: false
 
 jobs:
   chequear:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - name: Instalar dependencias
         run: |
           sudo apt-get update && sudo apt-get install -y poppler-utils
-          pip install requests pymupdf imagehash pillow rapidfuzz
+          pip install -r requirements.txt
       - name: Tests de matching
         run: python -m unittest discover -s tests -v
-      - name: Correr cron (con log a archivo)
+      - name: Correr cron
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -29,24 +35,18 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           INPI_CUIT: ${{ secrets.INPI_CUIT }}
           INPI_CLAVE: ${{ secrets.INPI_CLAVE }}
+          HEARTBEAT_PATH: debug/heartbeat.json
         run: |
           mkdir -p debug
-          python cron_check_boletines.py > debug/last_run.txt 2>&1 || echo "EXIT_CODE=$?" >> debug/last_run.txt
-          echo "--- curl directo a Supabase ---" >> debug/last_run.txt
-          curl -s -o /tmp/curlbody.json -w "HTTP_STATUS:%{http_code}\n" \
-            -X POST "$SUPABASE_URL/rest/v1/debug_logs" \
-            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Content-Type: application/json" \
-            -d '[{"mensaje":"curl directo de prueba"}]' >> debug/last_run.txt
-          cat /tmp/curlbody.json >> debug/last_run.txt
-        continue-on-error: true
-      - name: Commitear log de debug
-        run: |
-          git config user.email "bot@bot.com"
-          git config user.name "cron-bot"
-          git pull --rebase origin main || true
-          git add debug/last_run.txt
-          git commit -m "debug log $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "nada para commitear"
-          git push || echo "no se pudo pushear el log, no es crítico"
-        continue-on-error: true
+          set -o pipefail
+          python cron_check_boletines.py 2>&1 | tee debug/last_run.txt
+      - name: Subir heartbeat y log como artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: heartbeat-${{ github.run_id }}
+          path: |
+            debug/heartbeat.json
+            debug/last_run.txt
+          retention-days: 30
+          if-no-files-found: ignore

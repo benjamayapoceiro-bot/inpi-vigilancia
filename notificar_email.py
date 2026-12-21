@@ -166,7 +166,7 @@ def enviar_resumen(alertas_fuertes: list, avisos_vencimiento: list, destinatario
     address, app_password = _credenciales()
     if not address or not app_password:
         print("Sin GMAIL_ADDRESS/GMAIL_APP_PASSWORD configurados, no se manda mail")
-        return
+        return False
 
     cuerpo = _armar_cuerpo(alertas_fuertes, avisos_vencimiento, contexto=contexto)
     if alertas_fuertes or avisos_vencimiento:
@@ -176,6 +176,7 @@ def enviar_resumen(alertas_fuertes: list, avisos_vencimiento: list, destinatario
         asunto = "Vigilancia INPI — sin novedades (cron OK)"
     _mandar(address, app_password, destinatario or address, asunto, cuerpo)
     print("Mail de resumen enviado.")
+    return True
 
 
 def enviar_a_estudio(destinatario: str, nombre_estudio: str, alertas: list, vencimientos: list, contexto: str = None):
@@ -201,7 +202,7 @@ def enviar_a_estudio(destinatario: str, nombre_estudio: str, alertas: list, venc
     return True
 
 
-def repartir_por_estudio(grupos: dict, contexto: str = None):
+def repartir_por_estudio(grupos: dict, contexto: str = None, on_enviado=None):
     """grupos: {email: {"nombre": str, "alertas": [...], "vencimientos": [...]}}.
     Best-effort: un fallo no frena al resto. Devuelve cantidad enviada."""
     enviados = 0
@@ -211,6 +212,11 @@ def repartir_por_estudio(grupos: dict, contexto: str = None):
                                  g.get("alertas") or [], g.get("vencimientos") or [],
                                  contexto=contexto):
                 enviados += 1
+                if on_enviado:
+                    try:
+                        on_enviado(email, g)
+                    except Exception as e:
+                        print(f"on_enviado falló para {email}: {e}")
         except Exception as e:
             print(f"no se pudo mandar a {email}: {e}")
         time.sleep(1)  # Gmail limita envíos por minuto

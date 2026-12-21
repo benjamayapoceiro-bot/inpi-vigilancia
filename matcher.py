@@ -34,18 +34,74 @@ def normalizar_fonetico(s: str) -> str:
     Seseo, yeísmo y B/V; preserva CH, Ñ y W como contrastes propios."""
     original = str(s or "").upper()
     original = original.replace("Ñ", "\ue000").replace("CH", "\ue001")
+    original = original.replace("RR", "\ue002")  # RR != R (PERRO/PERO)
     s = _sin_acentos(original).replace("&", " Y ")
+    s = s.replace("PH", "F")  # antes de borrar la H (bug: PH quedaba P)
+    s = re.sub(r"\bH(?=I[AEOU])", "Y", s)  # HIELO suena YELO
+    s = re.sub(r"\bYI(?=[AEOU])", "Y", s)
     s = re.sub(r"QU", "K", s)
+    s = s.replace("Q", "K")
     s = s.replace("GUE", "G#E").replace("GUI", "G#I")  # G dura en GUE/GUI
+    s = s.replace("GÜE", "GWE").replace("GÜI", "GWI")
     s = re.sub(r"C(?=[EI])", "S", s)
     s = re.sub(r"C", "K", s)
+    s = s.replace("X", "KS")
     s = s.replace("Z", "S").replace("V", "B").replace("LL", "Y")
     s = re.sub(r"G(?=[EI])", "J", s)
-    s = s.replace("G#", "G").replace("H", "").replace("PH", "F")
-    s = s.replace("\ue000", "Ñ").replace("\ue001", "CH")
-    s = re.sub(r"(.)\1+", r"\1", s)
+    s = s.replace("G#", "G").replace("H", "")
+    s = s.replace("\ue000", "Ñ").replace("\ue001", "CH").replace("\ue002", "RR")
+    s = re.sub(r"([^R])\1+", r"\1", s)
     s = re.sub(r"[^A-Z0-9Ñ]", "", s)
     return s
+
+
+# --- Señal IPA (Epitran spa-Latn + PanPhon), opcional -------------------
+# Epitran ya modela seseo; se corrige yeísmo (ll/y inicial) y PH, que su
+# modelo resuelve mal. PanPhon aporta distancia por rasgos articulatorios.
+# Si las librerías no están, el matcher sigue con las reglas propias.
+try:
+    import epitran as _epitran
+    _epi = _epitran.Epitran("spa-Latn")
+except Exception:  # pragma: no cover
+    _epi = None
+try:
+    import panphon.distance as _panphon_distance
+    _panphon = _panphon_distance.Distance()
+except Exception:  # pragma: no cover
+    _panphon = None
+
+
+def clave_ipa(s: str) -> str:
+    """Transcripción IPA rioplatense aproximada, sin espacios."""
+    if _epi is None:
+        return ""
+    texto = str(s or "").upper().replace("Ñ", "\ue000")
+    texto = _sin_acentos(texto).replace("\ue000", "Ñ").replace("PH", "F")
+    palabras = re.findall(r"[A-ZÑ]+", texto)
+    partes = []
+    for w in palabras:
+        ipa = _epi.transliterate(w.lower())
+        ipa = ipa.replace("θ", "s")  # seseo por si el modelo cambia
+        # Yeísmo: ll ya sale ʝ; la y inicial ante vocal sale i -> ʝ.
+        ipa = re.sub(r"^i(?=[aeiou])", "ʝ", ipa)
+        partes.append(ipa)
+    return "".join(partes)
+
+
+def similitud_ipa(a: str, b: str) -> float:
+    ia, ib = clave_ipa(a), clave_ipa(b)
+    if not ia or not ib:
+        return 0.0
+    ratio = _ratio(ia, ib)
+    if _panphon is not None:
+        try:
+            dist = _panphon.feature_edit_distance(ia, ib)
+            # feature_edit_distance crece con inserciones; acotar a 0-1.
+            panphon_score = max(0.0, 1.0 - min(1.0, dist))
+            return round(max(ratio, panphon_score), 3)
+        except Exception:
+            pass
+    return round(ratio, 3)
 
 
 def singularizar(w: str) -> str:
@@ -110,6 +166,7 @@ def similitud(a: str, b: str, relacion: str = None) -> dict:
     a_up, b_up = _sin_acentos(a.upper()), _sin_acentos(b.upper())
     ortografica = _ratio(a_up, b_up)
     fonetica = _ratio(a_norm, b_norm)
+    ipa = similitud_ipa(a, b)
 
     # Orden de palabras: "CASA CUMBRE" vs "CUMBRE CASA" son la misma marca
     # en la práctica, pero el ratio sobre la cadena completa las penaliza
@@ -134,7 +191,7 @@ def similitud(a: str, b: str, relacion: str = None) -> dict:
         if relacion == "distinta":
             contencion = round(contencion * 0.85, 3)
 
-    score = max(ortografica, fonetica, orden, tset, fonetica_tokens, contencion)
+    score = max(ortografica, fonetica, ipa, orden, tset, fonetica_tokens, contencion)
 
     # No convertir contrastes fonológicos claros en coincidencias por una
     # distancia ortográfica corta: CH/Y, Ñ/N y W/B son sonidos distintos.
@@ -144,12 +201,13 @@ def similitud(a: str, b: str, relacion: str = None) -> dict:
         contraste_enie = a_norm.replace("Ñ", "N") == b_norm
         contraste_enie_inv = b_norm.replace("Ñ", "N") == a_norm
         contraste_w_b = a_norm.replace("W", "B") == b_norm or b_norm.replace("W", "B") == a_norm
+        contraste_rr = a_norm.replace("RR", "R") == b_norm or b_norm.replace("RR", "R") == a_norm
         inicio_fonetico_distinto = (
             len(palabras_a) == 1 and len(palabras_b) == 1
             and len(a_norm) >= 4 and len(b_norm) >= 4
             and a_norm[0] != b_norm[0] and ortografica < 0.90
         )
-        if contraste_ch_y or contraste_enie or contraste_enie_inv or contraste_w_b or inicio_fonetico_distinto:
+        if contraste_ch_y or contraste_enie or contraste_enie_inv or contraste_w_b or contraste_rr or inicio_fonetico_distinto:
             score = min(score, 0.59)
 
     # Bonus prefijo: marcas que arrancan igual suelen ser el mismo núcleo.
@@ -158,7 +216,8 @@ def similitud(a: str, b: str, relacion: str = None) -> dict:
 
     return {
         "ortografica": round(ortografica, 3),
-        "fonetica": round(max(fonetica, fonetica_tokens), 3),
+        "fonetica": round(max(fonetica, fonetica_tokens, ipa), 3),
+        "ipa": ipa,
         "fonetica_tokens": fonetica_tokens,
         "orden": round(orden, 3),
         "token_set": round(tset, 3),
@@ -174,9 +233,10 @@ def distancia_hash(hash_a: str, hash_b: str) -> float:
         a, b = int(hash_a, 16), int(hash_b, 16)
     except (ValueError, TypeError):
         return 0.0
+    bits = max(len(str(hash_a).strip()) * 4, len(str(hash_b).strip()) * 4, 1)
     xor = a ^ b
     bits_distintos = bin(xor).count("1")
-    return round(1 - (bits_distintos / 64), 3)
+    return round(1 - (bits_distintos / bits), 3)
 
 
 def distancia_logo_combinada(vig: dict, acta: dict) -> float:
@@ -187,7 +247,10 @@ def distancia_logo_combinada(vig: dict, acta: dict) -> float:
         dh = distancia_hash(vig["logo_dhash"], acta["logo_dhash"])
     if vig.get("logo_whash") and acta.get("logo_whash"):
         wh = distancia_hash(vig["logo_whash"], acta["logo_whash"])
-    scores = [s for s in (ph, dh, wh) if s is not None]
+    ah = None
+    if vig.get("logo_ahash") and acta.get("logo_ahash"):
+        ah = distancia_hash(vig["logo_ahash"], acta["logo_ahash"])
+    scores = [s for s in (ph, dh, wh, ah) if s is not None]
     if not scores:
         return 0.0
     # Un único hash es evidencia visual débil: penalizarlo para no disparar
@@ -197,7 +260,10 @@ def distancia_logo_combinada(vig: dict, acta: dict) -> float:
     if len(scores) >= 2 and min(scores) < 0.70:
         return round(min(scores) * 0.92, 3)
     if ph is not None and dh is not None and wh is not None:
-        return round(ph * 0.50 + dh * 0.30 + wh * 0.20, 3)
+        base = ph * 0.50 + dh * 0.30 + wh * 0.20
+        if ah is not None:
+            base = base * 0.85 + ah * 0.15
+        return round(base, 3)
     if ph is not None and dh is not None:
         return round(ph * 0.55 + dh * 0.45, 3)
     return round(sum(scores) / len(scores), 3)
@@ -291,7 +357,7 @@ def generar_borrador_oposicion(alerta: dict) -> str:
         f"confusión en el público consumidor (art. 3 inc. a y b, Ley 22.362).\n\n"
         f"[ESTE ES UN BORRADOR AUTOMÁTICO — revisar antecedentes, verificar vigencia "
         f"del derecho opositor, y completar fundamentos antes de presentar por TAD. "
-        f"Plazo: 30 días hábiles desde la publicación.]"
+        f"Plazo: 30 días corridos desde la publicación (art. 13, Ley 22.362).]"
     )
 
 
@@ -333,7 +399,9 @@ def buscar_coincidencias(marcas_vigiladas, actas_nuevas, umbral=0.60, umbral_log
                         "titular_nuevo": acta["titulares"], "similitud": sim,
                         "nivel_riesgo": riesgo["nivel"], "score_ajustado": riesgo["score_ajustado"],
                     })
-            if vig.get("tipo") in ("M", "F") and (vig.get("logo_phash") or vig.get("logo_dhash")):
+            # Si hay hashes de logo cargados, comparar aunque el tipo diga D:
+            # el tipo puede venir mal cargado y el logo es evidencia igual.
+            if vig.get("logo_phash") or vig.get("logo_dhash"):
                 score_logo = distancia_logo_combinada(vig, acta)
                 if score_logo >= umbral_logo_ef:
                     riesgo = calcular_riesgo(score_logo, relacion, "logo")

@@ -6,7 +6,11 @@ el historial ya descargado, sin esperar al próximo boletín.
 No vuelve a tocar boletines_procesados (evita duplicar ese registro).
 """
 import os
+import subprocess
+
 import requests
+
+from http_utils import sesion_con_reintentos, descargar_pdf_inpi, paginar
 
 from parse_boletin import parse_boletin
 from matcher import buscar_coincidencias
@@ -17,16 +21,27 @@ SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 HEADERS = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
 
 
+_session = sesion_con_reintentos()
+
+
 def supabase_get(tabla, params=""):
-    r = requests.get(f"{SUPABASE_URL}/rest/v1/{tabla}?{params}", headers=HEADERS, timeout=30)
-    r.raise_for_status()
-    return r.json()
+    def pagina(limit, offset):
+        sep = "&" if params else ""
+        r = _session.get(f"{SUPABASE_URL}/rest/v1/{tabla}?{params}{sep}limit={limit}&offset={offset}",
+                         headers=HEADERS, timeout=30)
+        r.raise_for_status()
+        return r.json()
+    return paginar(pagina)
 
 
-def supabase_insert(tabla, rows):
+def supabase_upsert_alertas(rows):
+    # Upsert por la misma clave que el cron: re-escanear no duplica alertas.
     if not rows:
         return
-    r = requests.post(f"{SUPABASE_URL}/rest/v1/{tabla}", headers=HEADERS, json=rows, timeout=30)
+    headers = {**HEADERS, "Prefer": "resolution=merge-duplicates"}
+    r = requests.post(
+        f"{SUPABASE_URL}/rest/v1/alertas?on_conflict=marca_vigilada_id,acta_nueva,boletin_numero",
+        headers=headers, json=rows, timeout=60)
     r.raise_for_status()
 
 
@@ -44,14 +59,14 @@ def main():
         url = f"https://portaltramites.inpi.gob.ar/Uploads/Boletines/{numero}_3_.pdf"
         pdf_path, txt_path = f"/tmp/{numero}.pdf", f"/tmp/{numero}.txt"
         try:
-            pdf_bytes = requests.get(url, timeout=60).content
             with open(pdf_path, "wb") as f:
-                f.write(pdf_bytes)
-            os.system(f"pdftotext -layout {pdf_path} {txt_path}")
+                f.write(descargar_pdf_inpi(_session, url))
+            subprocess.run(["pdftotext", "-layout", pdf_path, txt_path],
+                           timeout=60, check=True)
             actas = parse_boletin(txt_path)
             logos = extraer_logos(pdf_path)
             for acta in actas:
-                if acta["tipo"] in ("M", "F") and acta["acta"] in logos:
+                if acta["acta"] in logos:
                     acta["logo_phash"] = logos[acta["acta"]]["phash"]
                     acta["logo_dhash"] = logos[acta["acta"]]["dhash"]
                     if logos[acta["acta"]].get("whash"):
@@ -70,7 +85,7 @@ def main():
                 "requiere_oposicion": al["requiere_atencion"],
                 "borrador_oposicion": al["borrador_oposicion"],
             } for al in alertas]
-            supabase_insert("alertas", rows)
+            supabase_upsert_alertas(rows)
             total_alertas += len(rows)
             print(f"boletin {numero}: {len(actas)} actas, {len(rows)} alertas")
         except Exception as e:
