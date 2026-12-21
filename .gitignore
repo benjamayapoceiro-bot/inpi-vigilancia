@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+debug/
+rescan_output.txt
+*.pdf
+*.txt
+!requirements*.txt
+.DS_Store

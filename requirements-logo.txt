@@ -1,0 +1,4 @@
+# Opcional: verificación visual SIFT (logo_utils.verificar_con_sift).
+# No lo instala el cron todavía: se activa cuando el benchmark con logos
+# reales justifique el peso (~80 MB) en CI.
+opencv-python-headless==5.1.0.95

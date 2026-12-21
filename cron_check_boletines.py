@@ -1,5 +1,5 @@
 """
-Cron semanal — correr con GitHub Actions.
+Cron diario — correr con GitHub Actions.
 
 Flujo:
 1. Lee https://portaltramites.inpi.gob.ar/Boletines?Tipo_Item=3
@@ -20,6 +20,8 @@ import sys
 import time
 import traceback
 import requests
+
+from http_utils import paginar
 
 SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or ""
@@ -46,6 +48,36 @@ def reportar_a_supabase(mensaje: str):
         print("no se pudo reportar a debug_logs:", e)
 
 
+def escribir_heartbeat(estado: str, detalle: str = ""):
+    """Heartbeat con timestamp para artifact de Actions / diagnóstico.
+    Antes el único rastro era un log commiteado sin fecha, idéntico entre
+    corridas normales: imposible saber si la vigilancia corrió ayer."""
+    import json
+    from datetime import datetime, timezone
+    path = os.environ.get("HEARTBEAT_PATH", "debug/heartbeat.json")
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({
+                "estado": estado,
+                "detalle": detalle[:1000],
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            }, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("no se pudo escribir heartbeat:", e)
+
+
+def cargar_ledger_ya_enviadas(get_pagina):
+    """Claves del ledger anti-duplicados, paginando hasta agotar.
+
+    get_pagina(limit, offset) -> filas de notificaciones_enviadas.
+    Sin paginar, al superar ~1000 registros PostgREST cortaría la
+    lectura y volverían los emails duplicados que el ledger evita.
+    """
+    filas = paginar(get_pagina)
+    return {(f["alerta_key"], f["destinatario_hash"], f["tipo"]) for f in filas}
+
+
 def run():
     import re
     import subprocess
@@ -57,6 +89,11 @@ def run():
     from mantenimiento_cartera import procesar_logos_pendientes, generar_avisos_vencimiento
     from notificar_email import enviar_resumen, repartir_por_estudio, es_email_real
     from consultar_notificaciones_inpi import consultar_oposiciones_nuevas
+    from http_utils import sesion_con_reintentos, descargar_pdf_inpi
+    from plazos import fecha_limite_oposicion
+    import hashlib
+
+    session = sesion_con_reintentos()
 
     INPI_LISTADO = "https://portaltramites.inpi.gob.ar/Boletines?Tipo_Item=3"
 
@@ -66,10 +103,19 @@ def run():
             f"SUPABASE_SERVICE_ROLE_KEY presente: {bool(SUPABASE_KEY)}"
         )
 
-    def supabase_get(tabla, params=""):
-        r = requests.get(f"{SUPABASE_URL}/rest/v1/{tabla}?{params}", headers=HEADERS, timeout=30)
+    def supabase_get_pagina(tabla, params, limit, offset):
+        sep = "&" if params else ""
+        r = session.get(
+            f"{SUPABASE_URL}/rest/v1/{tabla}?{params}{sep}limit={limit}&offset={offset}",
+            headers=HEADERS, timeout=30,
+        )
         r.raise_for_status()
         return r.json()
+
+    def supabase_get(tabla, params=""):
+        # Paginado siempre: PostgREST corta en ~1000 filas y una cartera
+        # grande se procesaba incompleta sin error visible.
+        return paginar(lambda limit, offset: supabase_get_pagina(tabla, params, limit, offset))
 
     def supabase_rpc(nombre, payload=None):
         r = requests.post(
@@ -167,7 +213,7 @@ def run():
     )
 
     def listar_boletines_marcas_nuevas():
-        r = requests.get(INPI_LISTADO, timeout=30)
+        r = session.get(INPI_LISTADO, timeout=30)
         r.raise_for_status()
         html = r.text
         filas = re.findall(
@@ -226,6 +272,54 @@ def run():
     except Exception as e:
         reportar_a_supabase(f"WARN no se pudieron cargar emails de estudios: {e}")
 
+    # Ledger anti-duplicados de notificaciones. Si la tabla todavía no
+    # existe (migración sin aplicar), se degrada al comportamiento anterior
+    # con un WARN, sin romper el cron.
+    def clave_alerta(a):
+        return "|".join(str(a.get(k) or "") for k in
+                        ("marca_vigilada_id", "acta_nueva", "boletin_numero", "tipo_match"))
+
+    def hash_destinatario(email):
+        return hashlib.sha256(str(email).strip().lower().encode()).hexdigest()
+
+    _ledger_cache = {}
+
+    def ledger_ya_enviadas():
+        if "set" in _ledger_cache:
+            return _ledger_cache["set"]
+        try:
+            # Paginado explícito con orden estable por id: sin order,
+            # offset puede saltear o repetir filas entre páginas.
+            resultado = cargar_ledger_ya_enviadas(
+                lambda limit, offset: supabase_get_pagina(
+                    "notificaciones_enviadas",
+                    "select=alerta_key,destinatario_hash,tipo&order=id.asc",
+                    limit, offset,
+                )
+            )
+        except Exception as e:
+            reportar_a_supabase(f"WARN ledger de notificaciones no disponible: {e}")
+            resultado = set()
+        _ledger_cache["set"] = resultado
+        return resultado
+
+    def ledger_registrar(alertas, email, tipo):
+        if not alertas or not email:
+            return
+        filas = [{
+            "alerta_key": clave_alerta(a),
+            "destinatario_hash": hash_destinatario(email),
+            "canal": "email",
+            "tipo": tipo,
+        } for a in alertas]
+        try:
+            supabase_upsert("notificaciones_enviadas", filas,
+                            "alerta_key,destinatario_hash,canal,tipo")
+            ledger_ya_enviadas().update(
+                (f["alerta_key"], f["destinatario_hash"], f["tipo"]) for f in filas)
+        except Exception as e:
+            reportar_a_supabase(f"WARN no se pudo registrar ledger: {e}")
+
     def agrupar_para_estudios(alertas_fuertes, avisos_venc):
         grupos = {}
         def anotar(estudio_id, alerta=None, venc=None):
@@ -234,6 +328,9 @@ def run():
                 return
             g = grupos.setdefault(info["email"], {"nombre": info["nombre"], "alertas": [], "vencimientos": []})
             if alerta is not None:
+                ya = ledger_ya_enviadas()
+                if (clave_alerta(alerta), hash_destinatario(info["email"]), "estudio") in ya:
+                    return
                 g["alertas"].append(alerta)
             if venc is not None:
                 g["vencimientos"].append(venc)
@@ -258,9 +355,13 @@ def run():
                 (str(a.get("marca_vigilada_id")), str(a.get("acta_nueva")), str(a.get("boletin_numero")))
                 for a in alertas_para_enviar
             }
+            ya_admin = ledger_ya_enviadas()
+            admin_email = os.environ.get("GMAIL_ADDRESS") or ""
             for a in recientes or []:
                 clave = (str(a.get("marca_vigilada_id")), str(a.get("acta_nueva")), str(a.get("boletin_numero")))
                 if clave in claves:
+                    continue
+                if admin_email and (clave_alerta(a), hash_destinatario(admin_email), "admin") in ya_admin:
                     continue
                 marca = a.get("marcas_vigiladas") or {}
                 a["marca_vigilada"] = marca.get("nombre") or "Marca vigilada"
@@ -280,12 +381,16 @@ def run():
         grupos = agrupar_para_estudios(alertas_para_enviar, avisos_venc)
         if grupos:
             try:
-                n = repartir_por_estudio(grupos, contexto=contexto)
+                n = repartir_por_estudio(
+                    grupos, contexto=contexto,
+                    on_enviado=lambda email, g: ledger_registrar(g.get("alertas"), email, "estudio"),
+                )
                 reportar_a_supabase(f"Mails por estudio enviados: {n}/{len(grupos)}")
             except Exception as e:
                 reportar_a_supabase(f"WARN reparto por estudio falló: {e}")
         try:
-            enviar_resumen(alertas_para_enviar, avisos_venc, contexto=contexto)
+            if enviar_resumen(alertas_para_enviar, avisos_venc, contexto=contexto):
+                ledger_registrar(alertas_para_enviar, os.environ.get("GMAIL_ADDRESS"), "admin")
         except Exception as e:
             reportar_a_supabase(f"WARN resumen admin falló (se reintentará próxima corrida): {e}")
 
@@ -433,6 +538,7 @@ def run():
         notificar_todo(todas_las_alertas_fuertes, avisos_venc,
                        contexto="Sin boletines nuevos esta semana. Cartera al día.")
         reportar_a_supabase("OK: corrida completa, sin boletines nuevos")
+        escribir_heartbeat("ok", "sin boletines nuevos")
         return
     inicio = time.time()
     PRESUPUESTO_SEGUNDOS = 20 * 60  # deja margen dentro del límite de GitHub Actions
@@ -458,12 +564,10 @@ def run():
                 "ultimo_error": None,
             }], "numero_boletin")
 
-            pdf_bytes = requests.get(b["url"], timeout=60)
-            pdf_bytes.raise_for_status()
             pdf_path = f"/tmp/{b['numero']}.pdf"
             txt_path = f"/tmp/{b['numero']}.txt"
             with open(pdf_path, "wb") as f:
-                f.write(pdf_bytes.content)
+                f.write(descargar_pdf_inpi(session, b["url"]))
             subprocess.run(["pdftotext", "-layout", pdf_path, txt_path], timeout=60, check=True)
 
             actas = parse_boletin(txt_path)
@@ -478,12 +582,17 @@ def run():
                 pass
 
             logos = extraer_logos(pdf_path)
+            reportar_a_supabase(
+                f"boletin {b['numero']} logos: {len(logos)} asociados, stats={getattr(extraer_logos, 'stats', {})}"
+            )
             for acta in actas:
-                if acta["tipo"] in ("M", "F") and acta["acta"] in logos:
+                if acta["acta"] in logos:
                     acta["logo_phash"] = logos[acta["acta"]]["phash"]
                     acta["logo_dhash"] = logos[acta["acta"]]["dhash"]
                     if logos[acta["acta"]].get("whash"):
                         acta["logo_whash"] = logos[acta["acta"]]["whash"]
+                    if logos[acta["acta"]].get("ahash"):
+                        acta["logo_ahash"] = logos[acta["acta"]]["ahash"]
                     try:
                         png = logos[acta["acta"]].get("png")
                         if png:
@@ -504,7 +613,7 @@ def run():
 
             alertas = buscar_coincidencias(cartera, actas, umbral=0.60, umbral_logo=0.75)
 
-            fecha_limite = fecha_publicacion + timedelta(days=30)
+            fecha_limite = fecha_limite_oposicion(fecha_publicacion)
             rows = []
             plazos_rows = []
             for al in alertas:
@@ -595,15 +704,17 @@ def run():
                 f"Quedan {len(nuevos) - procesados_esta_corrida} pendientes para la próxima.")
     notificar_todo(todas_las_alertas_fuertes, avisos_venc, contexto=contexto)
     reportar_a_supabase(f"OK: corrida completa, {procesados_esta_corrida} de {len(nuevos)} boletines procesados")
+    escribir_heartbeat("ok", f"{procesados_esta_corrida}/{len(nuevos)} boletines procesados")
 
 
 if __name__ == "__main__":
+    escribir_heartbeat("corriendo", "arrancó el script")
     reportar_a_supabase("heartbeat: arrancó el script")
     try:
-        reportar_a_supabase("heartbeat: entrando a run()")
         run()
     except Exception:
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)
+        escribir_heartbeat("error", tb[-1000:])
         reportar_a_supabase(tb)
         sys.exit(1)
