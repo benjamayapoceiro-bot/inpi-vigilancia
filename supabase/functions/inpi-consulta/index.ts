@@ -11,7 +11,7 @@
 //
 // Body esperado (JSON):
 //   { "tipo": "denominacion", "valor": "MARCA A BUSCAR" }
-//   { "tipo": "cuit", "valor": "20458255297" }
+//   { "tipo": "cuit", "valor": "20XXXXXXXXX" }
 
 const INPI_WS_URL = "https://ws.inpi.gob.ar/wsinpi.asmx";
 const CORS_HEADERS = {
@@ -80,7 +80,8 @@ function parsearConsultaDenominacion(xml: string) {
     estado: extraerCampoSimple(b, "Estado"),
   }));
 
-  return { total: total ? parseInt(total, 10) : resultados.length, estado_servicio: estadoServicio, resultados };
+  const totalNum = total ? parseInt(total, 10) : NaN;
+  return { total: Number.isFinite(totalNum) ? totalNum : resultados.length, estado_servicio: estadoServicio, resultados };
 }
 
 // Extracción genérica de respaldo (para tipo "cuit" u otras consultas de
@@ -95,13 +96,24 @@ function extraerCampos(xml: string): Record<string, string> {
   return campos;
 }
 
+
+// Un SOAP Fault puede venir con HTTP 200 o 500: nunca debe leerse como
+// "sin coincidencias". El faultstring oficial de token inválido / integrador
+// inactivo / correo sin confirmar se devuelve como error 502 saneado.
+function extraerSoapFault(xml: string): string | null {
+  if (!/<(?:\w+:)?Fault[\s>]/.test(xml)) return null;
+  const m = xml.match(/<(?:\w+:)?faultstring>([^<]*)<\/(?:\w+:)?faultstring>/i)
+    || xml.match(/<(?:\w+:)?Text[^>]*>([^<]*)<\/(?:\w+:)?Text>/i);
+  return (m ? m[1].trim() : "El INPI devolvió un SOAP Fault sin detalle");
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
   }
 
   try {
-    const tokenIntegrador = Deno.env.get("INPI_TOKEN_INTEGRADOR") || "";
+    const tokenIntegrador = (Deno.env.get("INPI_TOKEN_INTEGRADOR") || "").trim();
     if (!tokenIntegrador) {
       return new Response(JSON.stringify({
         ok: false,
@@ -141,15 +153,16 @@ Deno.serve(async (req: Request) => {
         "SOAPAction": soapAction,
       },
       body: envelope,
+      signal: AbortSignal.timeout(20000),
     });
 
     const xmlTexto = await resp.text();
 
-    if (!resp.ok) {
+    const soapFault = extraerSoapFault(xmlTexto);
+    if (soapFault || !resp.ok) {
       return new Response(JSON.stringify({
         ok: false,
-        error: `INPI respondió HTTP ${resp.status}`,
-        xml_crudo: xmlTexto.slice(0, 4000),
+        error: soapFault ? `INPI rechazó la consulta: ${soapFault}` : `INPI respondió HTTP ${resp.status}`,
       }), { status: 502, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
     }
 
@@ -164,7 +177,6 @@ Deno.serve(async (req: Request) => {
         total,
         estado_servicio,
         resultados,
-        xml_crudo: xmlTexto.slice(0, 6000),
       }), { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
     }
 
@@ -173,7 +185,6 @@ Deno.serve(async (req: Request) => {
       tipo,
       valor,
       campos,
-      xml_crudo: xmlTexto.slice(0, 6000),
     }), { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
 
   } catch (err) {
