@@ -1,4 +1,0 @@
-Mail enviado a estudio FONS LEGAL - ADMIN <benjamayapoceiro@gmail.com>.
-Mail de resumen enviado.
---- curl directo a Supabase ---
-HTTP_STATUS:201
