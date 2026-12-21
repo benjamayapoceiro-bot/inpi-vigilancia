@@ -2,9 +2,12 @@
 //  inpi-consulta — Proxy SOAP hacia ws.inpi.gob.ar/wsinpi.asmx
 // ═══════════════════════════════════════════════════════════
 // Consultas de SOLO LECTURA del Servicio Web de ingreso de trámites
-// del INPI. No presenta trámites ni usa credenciales de usuario —
-// ConsultaDenominacion y ConsultaCuitOTitular son públicas según el
-// manual oficial (no llevan nodo DatosUsuario).
+// del INPI. No presenta trámites ni usa credenciales de usuario, pero
+// ConsultaDenominacion y ConsultaCuitOTitular exigen token de integrador
+// (elemento <tokenIntegrador> según el WSDL oficial de wsinpi.asmx).
+// El token vive SOLO como secret de Supabase: INPI_TOKEN_INTEGRADOR.
+// El WSDL no define campo de ID de integrador para estas consultas:
+// solo viaja el token, así que el ID no se manda ni se guarda acá.
 //
 // Body esperado (JSON):
 //   { "tipo": "denominacion", "valor": "MARCA A BUSCAR" }
@@ -24,6 +27,7 @@ function envelopeConsultaDenominacion(denominacion: string, tokenIntegrador: str
   <soap:Body>
     <tem:ConsultaDenominacion>
       <tem:Denominacion>${escapeXml(denominacion)}</tem:Denominacion>
+      <tem:tokenIntegrador>${escapeXml(tokenIntegrador)}</tem:tokenIntegrador>
     </tem:ConsultaDenominacion>
   </soap:Body>
 </soap:Envelope>`;
@@ -37,6 +41,7 @@ function envelopeConsultaCuitOTitular(cuit: string, titular: string, tokenIntegr
     <tem:ConsultaCuitOTitular>
       <tem:cuit>${escapeXml(cuit)}</tem:cuit>
       <tem:titular>${escapeXml(titular)}</tem:titular>
+      <tem:tokenIntegrador>${escapeXml(tokenIntegrador)}</tem:tokenIntegrador>
     </tem:ConsultaCuitOTitular>
   </soap:Body>
 </soap:Envelope>`;
@@ -96,6 +101,14 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
+    const tokenIntegrador = Deno.env.get("INPI_TOKEN_INTEGRADOR") || "";
+    if (!tokenIntegrador) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: "Falta el secret INPI_TOKEN_INTEGRADOR en Supabase: sin token de integrador el INPI no responde ConsultaDenominacion/ConsultaCuitOTitular",
+      }), { status: 503, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
+    }
+
     const { tipo, valor, titular } = await req.json();
 
     if (!tipo || !valor) {
