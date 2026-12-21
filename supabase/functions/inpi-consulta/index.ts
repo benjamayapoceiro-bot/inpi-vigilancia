@@ -2,13 +2,16 @@
 //  inpi-consulta — Proxy SOAP hacia ws.inpi.gob.ar/wsinpi.asmx
 // ═══════════════════════════════════════════════════════════
 // Consultas de SOLO LECTURA del Servicio Web de ingreso de trámites
-// del INPI. No presenta trámites ni usa credenciales de usuario —
-// ConsultaDenominacion y ConsultaCuitOTitular son públicas según el
-// manual oficial (no llevan nodo DatosUsuario).
+// del INPI. No presenta trámites ni usa credenciales de usuario, pero
+// ConsultaDenominacion y ConsultaCuitOTitular exigen token de integrador
+// (elemento <tokenIntegrador> según el WSDL oficial de wsinpi.asmx).
+// El token vive SOLO como secret de Supabase: INPI_TOKEN_INTEGRADOR.
+// El WSDL no define campo de ID de integrador para estas consultas:
+// solo viaja el token, así que el ID no se manda ni se guarda acá.
 //
 // Body esperado (JSON):
 //   { "tipo": "denominacion", "valor": "MARCA A BUSCAR" }
-//   { "tipo": "cuit", "valor": "20458255297" }
+//   { "tipo": "cuit", "valor": "20XXXXXXXXX" }
 
 const INPI_WS_URL = "https://ws.inpi.gob.ar/wsinpi.asmx";
 const CORS_HEADERS = {
@@ -24,6 +27,7 @@ function envelopeConsultaDenominacion(denominacion: string, tokenIntegrador: str
   <soap:Body>
     <tem:ConsultaDenominacion>
       <tem:Denominacion>${escapeXml(denominacion)}</tem:Denominacion>
+      <tem:tokenIntegrador>${escapeXml(tokenIntegrador)}</tem:tokenIntegrador>
     </tem:ConsultaDenominacion>
   </soap:Body>
 </soap:Envelope>`;
@@ -37,6 +41,7 @@ function envelopeConsultaCuitOTitular(cuit: string, titular: string, tokenIntegr
     <tem:ConsultaCuitOTitular>
       <tem:cuit>${escapeXml(cuit)}</tem:cuit>
       <tem:titular>${escapeXml(titular)}</tem:titular>
+      <tem:tokenIntegrador>${escapeXml(tokenIntegrador)}</tem:tokenIntegrador>
     </tem:ConsultaCuitOTitular>
   </soap:Body>
 </soap:Envelope>`;
@@ -75,7 +80,8 @@ function parsearConsultaDenominacion(xml: string) {
     estado: extraerCampoSimple(b, "Estado"),
   }));
 
-  return { total: total ? parseInt(total, 10) : resultados.length, estado_servicio: estadoServicio, resultados };
+  const totalNum = total ? parseInt(total, 10) : NaN;
+  return { total: Number.isFinite(totalNum) ? totalNum : resultados.length, estado_servicio: estadoServicio, resultados };
 }
 
 // Extracción genérica de respaldo (para tipo "cuit" u otras consultas de
@@ -90,12 +96,31 @@ function extraerCampos(xml: string): Record<string, string> {
   return campos;
 }
 
+
+// Un SOAP Fault puede venir con HTTP 200 o 500: nunca debe leerse como
+// "sin coincidencias". El faultstring oficial de token inválido / integrador
+// inactivo / correo sin confirmar se devuelve como error 502 saneado.
+function extraerSoapFault(xml: string): string | null {
+  if (!/<(?:\w+:)?Fault[\s>]/.test(xml)) return null;
+  const m = xml.match(/<(?:\w+:)?faultstring>([^<]*)<\/(?:\w+:)?faultstring>/i)
+    || xml.match(/<(?:\w+:)?Text[^>]*>([^<]*)<\/(?:\w+:)?Text>/i);
+  return (m ? m[1].trim() : "El INPI devolvió un SOAP Fault sin detalle");
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: CORS_HEADERS });
   }
 
   try {
+    const tokenIntegrador = (Deno.env.get("INPI_TOKEN_INTEGRADOR") || "").trim();
+    if (!tokenIntegrador) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error: "Falta el secret INPI_TOKEN_INTEGRADOR en Supabase: sin token de integrador el INPI no responde ConsultaDenominacion/ConsultaCuitOTitular",
+      }), { status: 503, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
+    }
+
     const { tipo, valor, titular } = await req.json();
 
     if (!tipo || !valor) {
@@ -128,15 +153,16 @@ Deno.serve(async (req: Request) => {
         "SOAPAction": soapAction,
       },
       body: envelope,
+      signal: AbortSignal.timeout(20000),
     });
 
     const xmlTexto = await resp.text();
 
-    if (!resp.ok) {
+    const soapFault = extraerSoapFault(xmlTexto);
+    if (soapFault || !resp.ok) {
       return new Response(JSON.stringify({
         ok: false,
-        error: `INPI respondió HTTP ${resp.status}`,
-        xml_crudo: xmlTexto.slice(0, 4000),
+        error: soapFault ? `INPI rechazó la consulta: ${soapFault}` : `INPI respondió HTTP ${resp.status}`,
       }), { status: 502, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
     }
 
@@ -151,7 +177,6 @@ Deno.serve(async (req: Request) => {
         total,
         estado_servicio,
         resultados,
-        xml_crudo: xmlTexto.slice(0, 6000),
       }), { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
     }
 
@@ -160,7 +185,6 @@ Deno.serve(async (req: Request) => {
       tipo,
       valor,
       campos,
-      xml_crudo: xmlTexto.slice(0, 6000),
     }), { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
 
   } catch (err) {

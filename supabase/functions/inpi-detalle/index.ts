@@ -52,8 +52,11 @@ serve(async (req) => {
     const reivindicaciones = get(/id="ContentPlaceHolder1_lblProductos"[^>]*>([\s\S]*?)<\/span>/i)?.slice(0, 4000) || null;
     const logoMatch = html.match(/id="ContentPlaceHolder1_imgLogo"[^>]*src="([^"]+)"/i) || html.match(/<img[^>]*class="[^"]*logo[^"]*"[^>]*src="([^"]+)"/i);
     const logo_url = logoMatch ? (logoMatch[1].startsWith("http") ? logoMatch[1] : "https://portaltramites.inpi.gob.ar/" + logoMatch[1].replace(/^\//, "")) : null;
-    const data = { acta: String(acta), denominacion, titular, clase, estado, reivindicaciones, logo_url, expediente_url: `https://portaltramites.inpi.gob.ar/MarcasConsultas/Grilla?acta=${acta}`, grilla, fetched_at: new Date().toISOString() };
-    await supabase.from("detalle_actas_inpi").upsert(data, { onConflict: "acta" });
+    const data = { acta: String(acta), denominacion, titular, clase, estado, reivindicaciones, logo_url, expediente_url: `https://portaltramites.inpi.gob.ar/MarcasConsultas/Resultado?acta=${encodeURIComponent(acta)}`, grilla, fetched_at: new Date().toISOString() };
+    // No cachear un detalle vacío: bloquearía reintentos por 30 días.
+    if (denominacion || grilla) {
+      await supabase.from("detalle_actas_inpi").upsert(data, { onConflict: "acta" });
+    }
     return new Response(JSON.stringify({ ok: true, data, cached: false }), { headers: { ...cors, "Content-Type": "application/json" } });
   } catch (e) {
     return new Response(JSON.stringify({ ok: false, error: String(e) }), { status: 500, headers: { ...cors, "Content-Type": "application/json" } });

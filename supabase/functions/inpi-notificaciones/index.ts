@@ -87,15 +87,20 @@ Deno.serve(async (req: Request) => {
         "SOAPAction": "http://tempuri.org/ConsultaNotificaciones",
       },
       body: envelope,
+      signal: AbortSignal.timeout(20000),
     });
 
     const xmlTexto = await resp.text();
 
-    if (!resp.ok) {
+    // Un SOAP Fault puede venir con HTTP 200: nunca debe leerse como ok.
+    const faultMatch = /<(?:\w+:)?Fault[\s>]/.test(xmlTexto)
+      ? (xmlTexto.match(/<(?:\w+:)?faultstring>([^<]*)<\/(?:\w+:)?faultstring>/i)
+        || xmlTexto.match(/<(?:\w+:)?Text[^>]*>([^<]*)<\/(?:\w+:)?Text>/i))
+      : null;
+    if (faultMatch || /<(?:\w+:)?Fault[\s>]/.test(xmlTexto) || !resp.ok) {
       return new Response(JSON.stringify({
         ok: false,
-        error: `INPI respondió HTTP ${resp.status}`,
-        xml_crudo: xmlTexto.slice(0, 4000),
+        error: faultMatch ? `INPI rechazó la consulta: ${faultMatch[1].trim()}` : `INPI respondió HTTP ${resp.status}`,
       }), { status: 502, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } });
     }
 
