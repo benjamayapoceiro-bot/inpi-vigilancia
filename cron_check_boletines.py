@@ -67,6 +67,102 @@ def escribir_heartbeat(estado: str, detalle: str = ""):
         print("no se pudo escribir heartbeat:", e)
 
 
+def subir_logos_de_alertas(alertas, actas, logos, numero_boletin, upload):
+    """Sube a Storage SOLO los logos de actas que generaron alerta.
+
+    Regla de Timmy (2026-12-31): comparar todos los logos en memoria y
+    guardar únicamente los similares a una marca de cartera/estudio. Subir
+    cada acta del boletín llenó Supabase (2,07 GB). Deja la URL en
+    acta["logo_url_acta"] para que la fila de alertas la tome como siempre.
+    Devuelve cuántos logos se subieron.
+    """
+    actas_con_alerta = {al.get("acta_nueva") for al in alertas}
+    subidos = 0
+    for acta in actas:
+        if acta.get("acta") not in actas_con_alerta:
+            continue
+        png = (logos.get(acta["acta"]) or {}).get("png")
+        if not png:
+            continue
+        try:
+            url_acta = upload(
+                f"actas/{numero_boletin}/{acta['acta']}.png", png, "image/png"
+            )
+        except Exception as e:
+            print(f"logo acta {acta['acta']} no se pudo subir: {e}")
+            continue
+        if url_acta:
+            acta["logo_url_acta"] = url_acta
+            subidos += 1
+    return subidos
+
+
+def _path_storage_desde_url(url):
+    """Extrae el path dentro del bucket logos-marcas desde la URL guardada."""
+    marcador = "/object/logos-marcas/"
+    if not url or marcador not in url:
+        return None
+    return url.split(marcador, 1)[1].split("?", 1)[0] or None
+
+
+def limpiar_logos_alertas_vencidos(get_alertas, borrar_objetos, limpiar_url,
+                                   ahora=None, dias=7, log=print):
+    """Borra logos de alertas guardados hace más de `dias` días (regla: 7).
+
+    La alerta conserva enlace_inpi para ver el logo en la fuente. Nunca toca
+    logos de cartera (logos/{id}.png): solo paths actas/. Si el mismo logo
+    está referenciado por varias alertas, se borra recién cuando TODAS
+    superaron la retención. Tolerante a fallos: ante cualquier error loguea
+    y devuelve 0 sin romper la corrida.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    ahora = ahora or datetime.now(timezone.utc)
+    corte = ahora - timedelta(days=dias)
+    try:
+        filas = get_alertas() or []
+    except Exception as e:
+        log(f"retención logos: no se pudieron leer alertas, se saltea: {e}")
+        return 0
+
+    por_path = {}
+    for fila in filas:
+        path = _path_storage_desde_url(fila.get("logo_url_acta"))
+        if not path or not path.startswith("actas/"):
+            continue  # cartera (logos/) y URLs ajenas: jamás se tocan
+        try:
+            creada = datetime.fromisoformat(
+                str(fila.get("created_at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if creada.tzinfo is None:
+            creada = creada.replace(tzinfo=timezone.utc)
+        por_path.setdefault(path, []).append((fila, creada))
+
+    vencidos = {
+        path: entradas for path, entradas in por_path.items()
+        if all(creada < corte for _, creada in entradas)
+    }
+    if not vencidos:
+        return 0
+    try:
+        borrar_objetos(sorted(vencidos))
+    except Exception as e:
+        log(f"retención logos: falló el borrado en Storage, se reintenta "
+            f"la próxima corrida: {e}")
+        return 0
+    for entradas in vencidos.values():
+        for fila, _ in entradas:
+            try:
+                limpiar_url(fila["id"])
+            except Exception as e:
+                log(f"retención logos: no se pudo limpiar logo_url_acta "
+                    f"de la alerta {fila.get('id')}: {e}")
+    log(f"retención logos: {len(vencidos)} logo(s) de alertas de más de "
+        f"{dias} días borrados de Storage")
+    return len(vencidos)
+
+
 def cargar_ledger_ya_enviadas(get_pagina):
     """Claves del ledger anti-duplicados, paginando hasta agotar.
 
@@ -204,6 +300,31 @@ def run():
                 _time.sleep(2 * (intento + 1))
         print(f"storage upload falló para {path} tras 3 intentos: {ultimo_error}")
         return None
+
+    def supabase_storage_delete(paths):
+        """Borra objetos del bucket logos-marcas vía Storage API (en tandas)."""
+        for i in range(0, len(paths), 100):
+            r = requests.delete(
+                f"{SUPABASE_URL}/storage/v1/object/logos-marcas",
+                headers=HEADERS, json={"prefixes": paths[i:i + 100]}, timeout=30,
+            )
+            r.raise_for_status()
+
+    # Retención: los logos de alertas viven 7 días y se borran solos (la
+    # alerta conserva enlace_inpi). Best-effort: nunca rompe la corrida.
+    try:
+        limpiar_logos_alertas_vencidos(
+            lambda: supabase_get(
+                "alertas",
+                "select=id,logo_url_acta,created_at&logo_url_acta=not.is.null",
+            ),
+            supabase_storage_delete,
+            lambda alerta_id: supabase_patch(
+                "alertas", alerta_id, {"logo_url_acta": None}),
+            log=reportar_a_supabase,
+        )
+    except Exception as e:
+        print(f"retención logos: error inesperado, se sigue igual: {e}")
 
     procesar_logos_pendientes(
         supabase_get, supabase_patch, supabase_insert, supabase_storage_upload,
@@ -593,16 +714,9 @@ def run():
                         acta["logo_whash"] = logos[acta["acta"]]["whash"]
                     if logos[acta["acta"]].get("ahash"):
                         acta["logo_ahash"] = logos[acta["acta"]]["ahash"]
-                    try:
-                        png = logos[acta["acta"]].get("png")
-                        if png:
-                            url_acta = supabase_storage_upload(
-                                f"actas/{b['numero']}/{acta['acta']}.png", png, "image/png"
-                            )
-                            if url_acta:
-                                acta["logo_url_acta"] = url_acta
-                    except Exception as e:
-                        print(f"logo acta {acta['acta']} no se pudo subir: {e}")
+                    # El PNG NO se sube acá: se compara en memoria y solo se
+                    # guarda si el acta genera alerta (ver subir_logos_de_alertas).
+                    # Subir todos los logos llenó Supabase (2,07 GB).
 
             try:
                 historico_rows = [{"acta": a["acta"], "clase": a["clase"], "tipo": a["tipo"], "denominacion": a["denominacion"] or None, "titulares": a["titulares"], "boletin_numero": b["numero"], "fecha_publicacion": fecha_publicacion.isoformat()} for a in actas if a.get("acta")]
@@ -612,6 +726,12 @@ def run():
                 reportar_a_supabase(f"boletin {b['numero']} WARN actas_historicas upsert falló: {e}")
 
             alertas = buscar_coincidencias(cartera, actas, umbral=0.60, umbral_logo=0.75)
+
+            # Recién ahora, con las alertas conocidas, se guardan los logos
+            # similares a la cartera/estudios; el resto nunca toca Storage.
+            subir_logos_de_alertas(
+                alertas, actas, logos, b["numero"], supabase_storage_upload,
+            )
 
             fecha_limite = fecha_limite_oposicion(fecha_publicacion)
             rows = []
